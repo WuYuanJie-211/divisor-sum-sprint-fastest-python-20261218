@@ -5,44 +5,45 @@ Reads /input/<id>.in (N, then N lines each holding one X) and writes
 MAKEFUN_OUTPUT_DIR stand in for the mounts outside the grader container;
 with no .in file present the program falls back to stdin/stdout.
 
-Method: trial division by the primes up to 1000, deterministic
-Miller-Rabin for 64-bit integers, perfect square/cube shortcuts,
-Brent's Pollard rho with batched gcd, then the multiplicative
-divisor-sum formula.  Results are cached per distinct X.
+Method: one gcd against the product of the primes up to 10000 strips
+every small factor at once (the primes dividing the gcd are then read
+off directly), a remainder of at most 10000**2 is prime outright, and
+larger remainders go through deterministic Miller-Rabin for 64-bit
+integers, perfect square/cube shortcuts, and Brent's Pollard rho whose
+batched gcd folds eight steps per modular reduction.  The divisor sum
+is built multiplicatively from the factorisation and cached per
+distinct X and per distinct remainder.
 """
 
 import os
 import sys
 from math import gcd, isqrt
 
+
+def _primes(limit=10000):
+    n = (limit + 1) // 2
+    bs = bytearray(b"\x01") * n
+    bs[0] = 0
+    i = 3
+    while i * i <= limit:
+        if bs[i // 2]:
+            start = i * i // 2
+            bs[start::i] = b"\x00" * ((n - 1 - start) // i + 1)
+        i += 2
+    return [2] + [2 * i + 1 for i in range(1, n) if bs[i]]
+
+
+_P = _primes()
+_PALL = 1
+for _p in _P:
+    _PALL *= _p
+
 # Deterministic Miller-Rabin bases for n < 2^64.
 _BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
 
-def _small_primes(limit=1000):
-    sieve = bytearray(b"\x01") * (limit + 1)
-    sieve[0:2] = b"\x00\x00"
-    for i in range(2, int(limit ** 0.5) + 1):
-        if sieve[i]:
-            step = i
-            start = i * i
-            sieve[start:limit + 1:step] = b"\x00" * ((limit - start) // step + 1)
-    return [i for i in range(limit + 1) if sieve[i]]
-
-
-_SMALL = _small_primes()
-
-
 def _mr(n):
-    """Deterministic Miller-Rabin for n < 2^64.
-
-    Callers trial-divide first, so n here is odd and has no prime factor
-    up to 1000; the small guards keep the test correct for any n anyway.
-    """
-    if n < 2:
-        return False
-    if n % 2 == 0:
-        return n == 2
+    """Deterministic Miller-Rabin for n < 2^64 (n odd, no factor <= 10000)."""
     d = n - 1
     s = (d & -d).bit_length() - 1
     d >>= s
@@ -64,15 +65,12 @@ def _mr(n):
 
 def _rho(n):
     """Return a nontrivial factor of composite n (Brent, batched gcd)."""
-    if n % 2 == 0:
-        return 2
+    _gcd = gcd
     c = 1
     while True:
         y = 2
         r = 1
-        q = 1
         g = 1
-        m = 128
         ys = y
         x = y
         while g == 1:
@@ -82,65 +80,74 @@ def _rho(n):
             k = 0
             while k < r and g == 1:
                 ys = y
-                lim = m if m < r - k else r - k
-                for _ in range(lim):
+                q = 1
+                lim = 256 if r - k > 256 else r - k
+                full = lim // 8
+                for _ in range(full):
                     y = (y * y + c) % n
-                    q = (q * (x - y)) % n
-                g = gcd(q, n)
-                k += m
+                    q *= x - y
+                    y = (y * y + c) % n
+                    q *= x - y
+                    y = (y * y + c) % n
+                    q *= x - y
+                    y = (y * y + c) % n
+                    q *= x - y
+                    y = (y * y + c) % n
+                    q *= x - y
+                    y = (y * y + c) % n
+                    q *= x - y
+                    y = (y * y + c) % n
+                    q *= x - y
+                    y = (y * y + c) % n
+                    q *= x - y
+                    q %= n
+                for _ in range(lim - full * 8):
+                    y = (y * y + c) % n
+                    q *= x - y
+                g = _gcd(q, n)
+                k += 256
             r <<= 1
-            if r > 1 << 22:
-                # Pathological polynomial for this n; abandon it and
-                # restart the search with the next one.
-                g = 0
-                break
-        if g == 0:
-            c += 1
-            continue
         if g == n:
             g = 1
             while g == 1:
                 ys = (ys * ys + c) % n
-                g = gcd(x - ys, n)
+                g = _gcd(x - ys, n)
             if g == n:
                 c += 1
                 continue
         return g
 
 
-def _cube_root(n):
-    """Return r with r**3 == n, or 0 when n is not a perfect cube."""
+def _cbrt(n):
+    """Integer cube root of n (exact; caller checks r**3 == n)."""
     r = round(n ** (1.0 / 3.0))
-    for cand in (r - 1, r, r + 1):
-        if cand > 1 and cand * cand * cand == n:
-            return cand
-    return 0
+    while r * r * r > n:
+        r -= 1
+    while (r + 1) * (r + 1) * (r + 1) <= n:
+        r += 1
+    return r
 
 
-def _factor_into(n, out):
-    """Add the prime factorisation of n to dict out (prime -> exponent).
-
-    n has no prime factor up to 1000 (the caller trial-divided), and
-    neither does anything split off it, so Miller-Rabin runs directly.
-    Perfect squares and cubes are peeled off with root checks before
-    Pollard rho: a squared 31-bit prime would otherwise cost a full
-    rho search, and root checks cost almost nothing.
-    """
+def _factor(n, fac):
+    """Add the factorisation of n to fac.  n has no prime factor <= 10000."""
     stack = [n]
     while stack:
         v = stack.pop()
         if v == 1:
             continue
-        if _mr(v):
-            out[v] = out.get(v, 0) + 1
+        if v <= 100000000:
+            fac[v] = fac.get(v, 0) + 1
             continue
         r = isqrt(v)
         if r * r == v:
             stack.append(r)
             stack.append(r)
             continue
-        r = _cube_root(v)
-        if r:
+        if _mr(v):
+            fac[v] = fac.get(v, 0) + 1
+            continue
+        r = _cbrt(v)
+        if r * r * r == v:
             stack.append(r)
             stack.append(r)
             stack.append(r)
@@ -151,6 +158,7 @@ def _factor_into(n, out):
 
 
 _CACHE = {}
+_FCACHE = {}
 
 
 def sigma(x):
@@ -162,22 +170,43 @@ def sigma(x):
         return cached
     fac = {}
     n = x
-    for p in _SMALL:
-        if p * p > n:
-            break
-        if n % p == 0:
-            e = 0
-            while n % p == 0:
-                n //= p
-                e += 1
-            fac[p] = e
-            if n == 1:
+    g = gcd(n, _PALL)
+    if g > 1:
+        gg = g
+        for p in _P:
+            if p * p > gg:
                 break
+            if gg % p == 0:
+                e = 0
+                while n % p == 0:
+                    n //= p
+                    e += 1
+                fac[p] = e
+                while gg % p == 0:
+                    gg //= p
+                if gg == 1:
+                    break
+        if gg > 1:
+            e = 0
+            while n % gg == 0:
+                n //= gg
+                e += 1
+            fac[gg] = e
     if n > 1:
-        _factor_into(n, fac)
+        rest = _FCACHE.get(n)
+        if rest is None:
+            rest = {}
+            _factor(n, rest)
+            _FCACHE[n] = rest
+        fac.update(rest)
     total = 1
     for p, e in fac.items():
-        total *= (pow(p, e + 1) - 1) // (p - 1)
+        if e == 1:
+            total *= p + 1
+        elif e == 2:
+            total *= p * p + p + 1
+        else:
+            total *= (pow(p, e + 1) - 1) // (p - 1)
     _CACHE[x] = total
     return total
 
@@ -211,6 +240,10 @@ def main():
             out_path = os.path.join(out_dir, name[:-3] + ".out")
             with open(out_path, "wb") as fh:
                 fh.write(solve_bytes(data))
+            try:
+                os.chmod(out_path, 0o644)
+            except OSError:
+                pass
     else:
         sys.stdout.buffer.write(solve_bytes(sys.stdin.buffer.read()))
 
